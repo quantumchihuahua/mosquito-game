@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>모기 잡기 게임</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      height: 100vh;
+      background: radial-gradient(ellipse at center, #fdf6e3 0%, #e6dcc4 100%);
+      font-family: -apple-system, "Segoe UI", sans-serif;
+    }
+    #webcam {
+      position: absolute;
+      width: 1px; height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    #overlay {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <video id="webcam" autoplay playsinline></video>
+  <canvas id="overlay"></canvas>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <script>
+    // ===== 기본 세팅 =====
+    const video = document.getElementById('webcam');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
+
+    function resizeCanvas() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    // ===== 게임 설정 (조정 가능) =====
+    const MOSQUITO_SIZE = 80;       // 모기 크기 (px)
+    const HIT_RADIUS = 55;          // 손-모기 충돌 반경 (px)
+    const HIT_VELOCITY = 18;        // 잡혔다고 인정되는 손 속도 임계값 (px/frame)
+    const DEAD_DURATION = 180;      // 죽고 화면에 남아있는 프레임 (60fps 기준 3초)
+    const GROUND_OFFSET = 60;       // 화면 바닥에서 여백
+    const GRAVITY = 0.6;
+
+    // ===== 모기 이미지 =====
+    const imgFlying = new Image();
+    const imgResting = new Image();
+    imgFlying.src = 'mosquito-flying.png';
+    imgResting.src = 'mosquito-resting.png';
+
+    // ===== 게임 상태 =====
+    let score = 0;
+    let handLandmarks = [];
+    let prevHandLandmarks = [];
+    let hitEffects = [];
+
+    // ===== 손 인식 =====
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    hands.onResults((results) => {
+      handLandmarks = results.multiHandLandmarks || [];
+    });
+
+    const camera = new Camera(video, {
+      onFrame: async () => { await hands.send({ image: video }); },
+      width: 1280, height: 720
+    });
+    camera.start();
+
+    // ===== 모기 클래스 =====
+    class Mosquito {
+      constructor() {
+        this.respawn();
+      }
+
+      respawn() {
+        this.x = Math.random() * (canvas.width - 100) + 50;
+        this.y = Math.random() * (canvas.height - GROUND_OFFSET) * 0.5;
+        this.targetX = this.x;
+        this.targetY = this.y;
+        this.state = 'flying';
+        this.stateTimer = 0;
+        this.vx = 0;
+        this.vy = 0;
+        this.rotation = 0;
+        this.rotSpeed = 0;
+        this.deadTimer = 0;
+        this.pickNewTarget();
+        this.setStateTimer();
+      }
+
+      pickNewTarget() {
+        this.targetX = Math.random() * (canvas.width - 100) + 50;
+        this.targetY = Math.random() * (canvas.height - GROUND_OFFSET) * 0.7;
+      }
+
+      setStateTimer() {
+        if (this.state === 'flying') {
+          this.stateTimer = 120 + Math.random() * 180;
+        } else {
+          this.stateTimer = 90 + Math.random() * 120;
+        }
+      }
+
+      hit(vx, vy) {
+        if (this.state === 'falling' || this.state === 'dead') return;
+        this.state = 'falling';
+        this.vx = vx * 0.3;
+        this.vy = -4 + Math.random() * 2;
+        this.rotSpeed = (Math.random() - 0.5) * 0.5;
+        score++;
+        hitEffects.push({ x: this.x, y: this.y, radius: 10, alpha: 1 });
+      }
+
+      update() {
+        if (this.state === 'falling') {
+          this.vy += GRAVITY;
+          this.x += this.vx;
+          this.y += this.vy;
+          this.rotation += this.rotSpeed;
+          this.rotSpeed *= 0.97;
+
+          // 화면 좌우 벗어나지 않게
+          if (this.x < MOSQUITO_SIZE / 2) {
+            this.x = MOSQUITO_SIZE / 2;
+            this.vx *= -0.5;
+          }
+          if (this.x > canvas.width - MOSQUITO_SIZE / 2) {
+            this.x = canvas.width - MOSQUITO_SIZE / 2;
+            this.vx *= -0.5;
+          }
+
+          if (this.y >= canvas.height - GROUND_OFFSET) {
+            this.y = canvas.height - GROUND_OFFSET;
+            this.state = 'dead';
+            this.deadTimer = DEAD_DURATION;
+            this.rotSpeed = 0;
+          }
+          return;
+        }
+
+        if (this.state === 'dead') {
+          this.deadTimer--;
+          if (this.deadTimer <= 0) this.respawn();
+          return;
+        }
+
+        this.stateTimer--;
+
+        if (this.state === 'flying') {
+          const dx = this.targetX - this.x;
+          const dy = this.targetY - this.y;
+          const dist = Math.hypot(dx, dy);
+          const speed = 2.5;
+
+          if (dist < 8) {
+            this.pickNewTarget();
+          } else {
+            this.x += (dx / dist) * speed + (Math.random() - 0.5) * 2;
+            this.y += (dy / dist) * speed + (Math.random() - 0.5) * 2;
+          }
+
+          if (this.stateTimer <= 0) {
+            if (Math.random() < 0.5) this.state = 'resting';
+            else this.pickNewTarget();
+            this.setStateTimer();
+          }
+        } else if (this.state === 'resting') {
+          if (this.stateTimer <= 0) {
+            this.state = 'flying';
+            this.pickNewTarget();
+            this.setStateTimer();
+          }
+        }
+      }
+
+      draw(ctx) {
+        const img = (this.state === 'flying') ? imgFlying : imgResting;
+
+        ctx.save();
+        ctx.translate(this.x, this.y);
+
+        if (this.state === 'flying') {
+          const bob = Math.sin(Date.now() * 0.02 + this.x) * 2;
+          ctx.translate(0, bob);
+        } else if (this.state === 'falling') {
+          ctx.rotate(this.rotation);
+        } else if (this.state === 'dead') {
+          ctx.rotate(Math.PI / 2);
+          ctx.globalAlpha = 0.75;
+        }
+
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(
+            img,
+            -MOSQUITO_SIZE / 2, -MOSQUITO_SIZE / 2,
+            MOSQUITO_SIZE, MOSQUITO_SIZE
+          );
+        }
+        ctx.restore();
+      }
+    }
+
+    const mosquitoes = [new Mosquito(), new Mosquito()];
+
+    // ===== 손 그리기 =====
+    const HAND_LINES = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],
+      [9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],
+      [0,17]
+    ];
+
+    function drawHand(landmarks) {
+      const px = (lm) => (1 - lm.x) * canvas.width;
+      const py = (lm) => lm.y * canvas.height;
+
+      ctx.strokeStyle = 'rgba(20, 80, 200, 0.85)';
+      ctx.lineWidth = 4;
+      ctx.shadowColor = 'rgba(20, 80, 200, 0.6)';
+      ctx.shadowBlur = 12;
+      for (const [a, b] of HAND_LINES) {
+        ctx.beginPath();
+        ctx.moveTo(px(landmarks[a]), py(landmarks[a]));
+        ctx.lineTo(px(landmarks[b]), py(landmarks[b]));
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = '#1452c8';
+      for (const lm of landmarks) {
+        ctx.beginPath();
+        ctx.arc(px(lm), py(lm), 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+    }
+
+    // ===== 충돌 판정 =====
+    function checkHits() {
+      if (prevHandLandmarks.length === 0) return;
+
+      for (let h = 0; h < handLandmarks.length; h++) {
+        const lm = handLandmarks[h];
+        const prev = prevHandLandmarks[h];
+        if (!prev || prev.length !== lm.length) continue;
+
+        for (let i = 0; i < lm.length; i++) {
+          const cx = (1 - lm[i].x) * canvas.width;
+          const cy = lm[i].y * canvas.height;
+          const pcx = (1 - prev[i].x) * canvas.width;
+          const pcy = prev[i].y * canvas.height;
+          const vx = cx - pcx;
+          const vy = cy - pcy;
+          const speed = Math.hypot(vx, vy);
+
+          if (speed < HIT_VELOCITY) continue;
+
+          for (const m of mosquitoes) {
+            if (m.state === 'falling' || m.state === 'dead') continue;
+            const dist = Math.hypot(cx - m.x, cy - m.y);
+            if (dist < HIT_RADIUS) {
+              m.hit(vx, vy);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // ===== 점수 표시 =====
+    function drawScore() {
+      ctx.fillStyle = '#333';
+      ctx.font = 'bold 32px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`잡은 모기: ${score}`, canvas.width - 30, 50);
+    }
+
+    // ===== 충돌 효과 =====
+    function drawHitEffects() {
+      for (let i = hitEffects.length - 1; i >= 0; i--) {
+        const e = hitEffects[i];
+        ctx.strokeStyle = `rgba(220, 60, 60, ${e.alpha})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, e.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        e.radius += 4;
+        e.alpha -= 0.04;
+        if (e.alpha <= 0) hitEffects.splice(i, 1);
+      }
+    }
+
+    // ===== 바닥 표시 (옅은 그림자) =====
+    function drawGround() {
+      const y = canvas.height - GROUND_OFFSET;
+      const gradient = ctx.createLinearGradient(0, y, 0, canvas.height);
+      gradient.addColorStop(0, 'rgba(0,0,0,0)');
+      gradient.addColorStop(1, 'rgba(120,90,60,0.18)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, y, canvas.width, GROUND_OFFSET);
+    }
+
+    // ===== 메인 루프 =====
+    function loop() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      drawGround();
+
+      for (const m of mosquitoes) {
+        m.update();
+        m.draw(ctx);
+      }
+
+      for (const lm of handLandmarks) {
+        drawHand(lm);
+      }
+
+      checkHits();
+      drawHitEffects();
+      drawScore();
+
+      prevHandLandmarks = handLandmarks.map(lm => lm.map(p => ({ x: p.x, y: p.y })));
+
+      requestAnimationFrame(loop);
+    }
+    loop();
+  </script>
+</body>
+</html>
